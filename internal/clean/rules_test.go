@@ -50,10 +50,11 @@ func TestApply(t *testing.T) {
 			wantGone: []string{"si"},
 		},
 		{
-			name:     "referral",
-			in:       "https://pointc.co/post/?ref=werd.io",
-			want:     "https://pointc.co/post/",
-			wantGone: []string{"ref"},
+			// Bare ref is deliberately not a built-in rule: on some sites it is
+			// functional. Users opt in with --remove ref.
+			name: "bare ref survives by default",
+			in:   "https://pointc.co/post/?ref=werd.io",
+			want: "https://pointc.co/post/?ref=werd.io",
 		},
 		{
 			name: "clean url untouched",
@@ -131,6 +132,21 @@ func TestAddHostParams(t *testing.T) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 	if len(gone) != 1 || gone[0] != "gca-ft" {
+		t.Errorf("removed = %v", gone)
+	}
+}
+
+func TestRefIsOptIn(t *testing.T) {
+	r := Default()
+	r.AddParam("ref")
+	got, gone, err := r.Apply("https://pointc.co/post/?ref=werd.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "https://pointc.co/post/"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if len(gone) != 1 || gone[0] != "ref" {
 		t.Errorf("removed = %v", gone)
 	}
 }

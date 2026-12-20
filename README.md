@@ -136,14 +136,14 @@ Three ways to adjust, from permanent to one-off.
 ClearURLs and the built-ins:
 
 ```sh
-karakeep-scrub scan --keep utm_campaign          # global
+karakeep-scrub scan --keep utm_campaign          # everywhere
 karakeep-scrub scan --keep pointc.co:ref         # only on that host
 ```
 
 **2. Add something.** For parameters the rulesets do not know yet:
 
 ```sh
-karakeep-scrub clean --remove gca-ft,gca-ds
+karakeep-scrub clean --remove ref                # referral params, off by default
 karakeep-scrub clean --remove 'tcpalm.com:gca-ft'
 ```
 
@@ -154,8 +154,8 @@ follows your preference:
 {
   "url": "https://karakeep.example.com",
   "token": "ak2_...",
-  "keep":    ["utm_campaign", "pointc.co:ref"],
-  "remove":  ["gca-ft", "tcpalm.com:gca-ds"]
+  "keep":    ["utm_campaign"],
+  "remove":  ["ref", "tcpalm.com:gca-ds"]
 }
 ```
 
@@ -174,7 +174,7 @@ Two tiers, deliberately:
 - **Global**: tracking on any site. `utm_*` (by prefix), `fbclid`, `gclid`,
   `gbraid`, `wbraid`, `msclkid`, `twclid`, `yclid`, `igshid`, `mc_cid`, `mc_eid`,
   `_hsenc`, `_hsmi`, `mkt_tok`, `srsltid`, `cmpid`, `spm`, `s_cid`, `vero_id`,
-  `ref`, and a few more.
+  and a few more.
 - **Host-scoped**: tracking only on particular sites, left alone everywhere else.
   - `*.substack.com`: `publication_id`, `post_id`, `r`, `isFreemail`,
     `triedRedirect`
@@ -185,6 +185,10 @@ Two tiers, deliberately:
 `?source=` may be load-bearing on another site, so it is removed only where the
 rules name the host. `--keep` is there for the cases where even that is too
 aggressive.
+
+One deliberate omission: bare `ref`. ClearURLS does not strip it either, because
+on some sites it carries meaning rather than attribution, so it is opt-in:
+`--remove ref`, or `--remove "example.com:ref"` for one host.
 
 ## ClearURLs rules (optional)
 
@@ -203,11 +207,14 @@ maintained upstream.
 
 Measured on the 22 URLs from a real library that needed cleaning:
 
-| rules | flagged | notes |
+| rules | flagged | result |
 |---|---|---|
-| built-in (default) | 22 of 22 | |
-| ClearURLs only (`--no-builtin`) | 18 of 22 | missed four links whose only parameter was `ref=`; left parameters behind on four more (Substack internals on three, Patreon `post_id` on one) |
-| both (`--rules clearurls`) | 22 of 22 | also catches `CMP=` on the Guardian and `smid=` on the New York Times, which the built-ins do not know |
+| built-in (default) | 18 of 22 | those 18 cleaned completely; the four links whose only parameter was `ref=` are not flagged, by the choice above |
+| ClearURLs only (`--no-builtin`) | 18 of 22 | same four unflagged, and parameters left behind on four of the eighteen (Substack internals on three, Patreon `post_id` on one) |
+| both (`--rules clearurls`) | 18 of 22 | same four unflagged, nothing left on the eighteen, and it also catches `CMP=` on the Guardian and `smid=` on the New York Times, which the built-ins do not know |
+
+With `--remove ref` the missing four are covered too, which is the intended way
+to get from 18 to 22.
 
 Coverage is why `--rules` layers instead of replacing. Supported ClearURLs fields:
 `urlPattern`, `rules`, `rawRules`, `exceptions` and `completeProvider`.
@@ -237,3 +244,12 @@ video id happened to contain `kw`, and a regression test covers exactly that.
 go test ./...   # hermetic: client, rules and CLI suites use httptest servers
 go vet ./...
 ```
+
+The same checks run on every push in GitHub Actions (`.github/workflows/test.yml`).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+The ClearURLS rules are not part of this repository and keep their own licence
+(LGPL-3), which is one reason they are fetched at runtime rather than bundled.

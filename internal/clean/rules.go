@@ -71,8 +71,12 @@ var globalParams = []string{
 	"s_cid", "vero_id", "oly_anon_id", "oly_enc_id", "rb_clickid", "srsltid",
 	"wbraid", "gclsrc", "pk_campaign", "pk_kwd", "mtm_campaign", "mtm_source",
 	"matomo_campaign", "sc_cid", "sms_source", "sms_click", "sc_channel",
-	"sc_campaign", "vgo_ee", "ck_subscriber_id", "trk", "trkcampaign", "ref",
+	"sc_campaign", "vgo_ee", "ck_subscriber_id", "trk", "trkcampaign",
 }
+
+// Deliberately absent: bare "ref". ClearURLS does not strip it either, because
+// on some sites it is functional rather than attribution. Add it per run with
+// --remove ref, or per host with --remove "example.com:ref".
 
 // globalPrefixes are matched against the start of a parameter name.
 var globalPrefixes = []string{"utm_", "gs_", "piwik_", "hsa_", "at_", "wt_mc"}
