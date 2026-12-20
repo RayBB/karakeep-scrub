@@ -68,7 +68,9 @@ Useful flags:
 |---|---|
 | `--json` | machine-readable output; also makes `clean` non-interactive |
 | `--dry-run` | show what would change, touch nothing (same as `scan`) |
-| `--rules PATH\|URL` | layer ClearURLS rules on the built-ins |
+| `--rules SRC` | layer ClearURLS rules on the built-ins: a path, an https URL, or `clearurls` |
+| `--no-builtin` | use only the rules file (see below for why you'd want this) |
+| `--refresh-rules` | re-fetch the ClearURLS rules instead of using the cache |
 | `--state-dir DIR` | where the journal lives, or `$KARAKEEP_SCRUB_STATE` |
 
 ### Auditing without network access
@@ -102,15 +104,43 @@ so it stays unless the host says otherwise.
 
 ## ClearURLS rules
 
-You can layer the community [ClearURLS rules](https://github.com/ClearURLs/Rules)
-on top, which covers far more sites than the built-ins:
+Layer the community [ClearURLS rules](https://github.com/ClearURLs/Rules) on top
+of the built-ins with one flag:
 
 ```sh
-curl -LO https://raw.githubusercontent.com/ClearURLs/Rules/master/data.min.json
-karakeep-scrub scan --rules data.min.json
+karakeep-scrub scan --rules clearurls           # fetch once, cached for 7 days
+karakeep-scrub clean --rules clearurls --yes
+karakeep-scrub scan --rules clearurls --refresh-rules   # force a re-fetch
 ```
 
-`--rules` accepts a file or an `https://` URL. Only a subset of ClearURLS
+`--rules` also takes a path or any `https://` URL, for a pinned copy or an
+offline machine. The fetched document is cached under the state directory, so
+repeat runs need no network, and a failed refresh falls back to the cached copy
+with a warning rather than failing the run.
+
+The ruleset is not vendored into this repo: it is LGPL-3 data maintained
+upstream, and a stale embedded copy would quietly mislead.
+
+### Does ClearURLS actually cover this stuff?
+
+Measured, not assumed — the 22 URLs from a real library that needed cleaning:
+
+| ruleset | caught | residue |
+|---|---|---|
+| built-in | 22 of 22 | none |
+| ClearURLS alone (`--no-builtin`) | 18 of 22 | 4 links with only `?ref=` were not flagged at all; Substack `publication_id` / `post_id` / `r` / `isFreemail` / `triedRedirect` and Patreon `post_id` were left behind on 4 more |
+| both (the default with `--rules`) | 22 of 22, plus sites the built-ins don't know | — |
+
+ClearURLS has no Substack provider and no generic `ref` rule, which is why its
+own results beat the built-ins on breadth but lose on these particular links. It
+still earns its place: on the same library it also caught `CMP=` on the
+Guardian and `smid=` on the New York Times, neither of which the built-ins know
+about. Use both.
+
+`--no-builtin` exists so you can see the community ruleset's own behaviour,
+which is how the table above was produced.
+
+Only a subset of ClearURLS
 semantics is implemented: `urlPattern`, `rules`, `rawRules`, `exceptions` and
 `completeProvider`. Referral-marketing and redirection rules are ignored on
 purpose — silently rewriting a bookmark to a *different* URL is not a decision

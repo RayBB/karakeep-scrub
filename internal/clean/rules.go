@@ -93,6 +93,12 @@ func Default() *Rules {
 	return r
 }
 
+// Empty returns a ruleset with nothing in it, so callers can run a rules file
+// (ClearURLS, say) on its own without the built-in defaults.
+func Empty() *Rules {
+	return &Rules{params: map[string]bool{}, hosts: map[string]map[string]bool{}}
+}
+
 // AddHostParams scopes extra tracking parameter names to a host and its
 // subdomains.
 func (r *Rules) AddHostParams(host string, params ...string) {

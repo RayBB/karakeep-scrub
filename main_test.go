@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -317,5 +318,128 @@ func TestResolveStateDirPrecedence(t *testing.T) {
 	t.Setenv("KARAKEEP_SCRUB_STATE", "")
 	if got, _ := resolveStateDir(""); got != filepath.Join("/xdg", "karakeep-scrub") {
 		t.Errorf("default = %q", got)
+	}
+}
+
+func TestNoBuiltinUsesOnlyTheRulesFile(t *testing.T) {
+	_, url := startFake(t)
+	rulesPath := filepath.Join(t.TempDir(), "rules.json")
+	// A rules file that mentions nothing relevant to the fake's dirty URL.
+	if err := os.WriteFile(rulesPath, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := doRun(t, "scan", "--url", url, "--token", "tok",
+		"--rules", rulesPath, "--no-builtin", "--json")
+	if err != nil {
+		t.Fatalf("scan error = %v", err)
+	}
+	var got struct {
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Count != 0 {
+		t.Errorf("--no-builtin still applied built-in rules: %d candidates", got.Count)
+	}
+}
+
+// The "clearurls" alias is the only rules source that touches the network, so
+// caching behaviour is worth pinning down: one fetch, then the cache, and a
+// cached copy survives a failed refresh.
+func TestClearURLAliasCachesAndFallsBack(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		fmt.Fprint(w, `{"providers":{"T":{"urlPattern":"t\\.test","rules":["tag"]}}}`)
+	}))
+	defer srv.Close()
+
+	old := clearURLSRulesURL
+	clearURLSRulesURL = srv.URL
+	t.Cleanup(func() { clearURLSRulesURL = old })
+
+	stateDir := t.TempDir()
+	var log strings.Builder
+
+	if _, err := resolveRulesBytes("clearurls", stateDir, false, &log); err != nil {
+		t.Fatalf("first fetch: %v", err)
+	}
+	if _, err := resolveRulesBytes("clearurls", stateDir, false, &log); err != nil {
+		t.Fatalf("second read: %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("expected one fetch then a cached read, got %d fetches", calls)
+	}
+
+	if _, err := resolveRulesBytes("clearurls", stateDir, true, &log); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if calls != 2 {
+		t.Errorf("refresh should re-fetch, got %d fetches", calls)
+	}
+
+	// Now break upstream and ask for a refresh: the cached copy should win.
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "nope", http.StatusInternalServerError)
+	}))
+	defer broken.Close()
+	clearURLSRulesURL = broken.URL
+
+	log.Reset()
+	if _, err := resolveRulesBytes("clearurls", stateDir, true, &log); err != nil {
+		t.Fatalf("cached fallback failed: %v", err)
+	}
+	if !strings.Contains(log.String(), "using the cached copy") {
+		t.Errorf("expected a warning about the cache, got %q", log.String())
+	}
+}
+
+func TestClearURLAliasWithoutCacheIsAnError(t *testing.T) {
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "nope", http.StatusInternalServerError)
+	}))
+	defer broken.Close()
+	old := clearURLSRulesURL
+	clearURLSRulesURL = broken.URL
+	t.Cleanup(func() { clearURLSRulesURL = old })
+
+	if _, err := resolveRulesBytes("clearurls", t.TempDir(), true, io.Discard); err == nil {
+		t.Fatal("expected an error when there is no cache to fall back on")
+	}
+}
+
+func TestRulesAliasEndToEnd(t *testing.T) {
+	rules := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A rule that only this server's document could produce.
+		fmt.Fprint(w, `{"providers":{"Site":{"urlPattern":"example\\.com","rules":["id"]}}}`)
+	}))
+	defer rules.Close()
+	old := clearURLSRulesURL
+	clearURLSRulesURL = rules.URL
+	t.Cleanup(func() { clearURLSRulesURL = old })
+
+	_, url := startFake(t)
+	t.Setenv("KARAKEEP_SCRUB_STATE", t.TempDir())
+
+	out, _, err := doRun(t, "scan", "--url", url, "--token", "tok",
+		"--rules", "clearurls", "--no-builtin", "--json")
+	if err != nil {
+		t.Fatalf("scan error = %v", err)
+	}
+	var got struct {
+		Candidates []struct {
+			ID     string `json:"id"`
+			NewURL string `json:"new_url"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Candidates) != 1 || got.Candidates[0].ID != "clean" {
+		t.Fatalf("expected only the ?id=7 bookmark to match, got %+v", got.Candidates)
+	}
+	if want := "https://example.com/fine"; got.Candidates[0].NewURL != want {
+		t.Errorf("new_url = %q, want %q", got.Candidates[0].NewURL, want)
 	}
 }

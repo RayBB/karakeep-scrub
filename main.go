@@ -177,12 +177,29 @@ func newClient(s settings) (*karakeep.Client, error) {
 
 // loadRules builds the ruleset: built-ins first, then optionally a ClearURLS
 // rules document layered on top.
-func loadRules(source string, errOut io.Writer) (*clean.Rules, error) {
-	rules := clean.Default()
-	if source == "" {
+// clearURLSRulesURL is the community ruleset, cached when fetched through the
+// "clearurls" alias. A variable so tests can point it at a local server.
+var clearURLSRulesURL = "https://raw.githubusercontent.com/ClearURLs/Rules/master/data.min.json"
+
+// rulesOptions says which rules to load and where a fetched ruleset is cached.
+type rulesOptions struct {
+	source   string // a path, an https URL, or "clearurls" for the upstream ruleset
+	builtin  bool   // include the built-in rules
+	stateDir string // cache location for the "clearurls" alias
+	refresh  bool   // ignore a fresh cache and re-fetch
+}
+
+func loadRules(opt rulesOptions, errOut io.Writer) (*clean.Rules, error) {
+	var rules *clean.Rules
+	if opt.builtin {
+		rules = clean.Default()
+	} else {
+		rules = clean.Empty()
+	}
+	if opt.source == "" {
 		return rules, nil
 	}
-	data, err := readRulesSource(source)
+	data, err := resolveRulesBytes(opt.source, opt.stateDir, opt.refresh, errOut)
 	if err != nil {
 		return nil, fmt.Errorf("read rules: %w", err)
 	}
@@ -196,6 +213,64 @@ func loadRules(source string, errOut io.Writer) (*clean.Rules, error) {
 	}
 	rules.AddProviders(providers...)
 	return rules, nil
+}
+
+// resolveRulesBytes fetches or reads a rules document. The "clearurls" alias is
+// the only source that touches the network implicitly, so it is cached in the
+// state directory and reused when fresh, which keeps repeat runs offline.
+func resolveRulesBytes(source, stateDir string, refresh bool, errOut io.Writer) ([]byte, error) {
+	if source != "clearurls" {
+		return readRulesSource(source)
+	}
+	dir, err := resolveStateDir(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	cachePath := filepath.Join(dir, "cache", "clearurls-data.min.json")
+
+	if !refresh {
+		if data, err := readIfFresh(cachePath, clearURLSCacheTTL); err == nil {
+			return data, nil
+		}
+	}
+	data, err := readRulesSource(clearURLSRulesURL)
+	if err != nil {
+		if cached, cacheErr := os.ReadFile(cachePath); cacheErr == nil {
+			fmt.Fprintf(errOut, "warning: could not refresh the ClearURLS rules (%v); using the cached copy\n", err)
+			return cached, nil
+		}
+		return nil, err
+	}
+	if err := writeCache(cachePath, data); err != nil {
+		fmt.Fprintf(errOut, "warning: could not cache the ClearURLS rules: %v\n", err)
+	}
+	return data, nil
+}
+
+// clearURLSCacheTTL keeps the community ruleset current without fetching on
+// every run.
+const clearURLSCacheTTL = 7 * 24 * time.Hour
+
+func readIfFresh(path string, ttl time.Duration) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if time.Since(info.ModTime()) > ttl {
+		return nil, fmt.Errorf("%s is stale", path)
+	}
+	return os.ReadFile(path)
+}
+
+func writeCache(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func readRulesSource(src string) ([]byte, error) {
@@ -327,24 +402,54 @@ func runScan(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var (
-		conn     connFlags
-		rules    string
-		asJSON   bool
-		fromJSON string
+		conn      connFlags
+		rules     string
+		asJSON    bool
+		noBuiltin bool
+		refresh   bool
+		fromJSON  string
+		stateDir  string
 	)
 	addConnFlags(fs, &conn)
-	fs.StringVar(&rules, "rules", "", "ClearURLS rules file or URL")
+	fs.StringVar(&rules, "rules", "", "ClearURLS rules file, URL, or \"clearurls\"")
+	fs.StringVar(&stateDir, "state-dir", "", "directory for the journal and rules cache")
 	fs.BoolVar(&asJSON, "json", false, "machine-readable output")
+	fs.BoolVar(&noBuiltin, "no-builtin", false, "use only the rules file, not the built-in rules")
+	fs.BoolVar(&refresh, "refresh-rules", false, "re-fetch the ClearURLS rules instead of using the cache")
 	fs.StringVar(&fromJSON, "from-json", "", "read bookmarks from a saved API response instead of the instance")
 	if stop, err := parse(fs, args); stop {
 		return err
 	}
-	return doScan(conn, rules, asJSON, fromJSON, out, errOut)
+	return doScan(scanOptions{
+		conn:     conn,
+		rules:    rules,
+		asJSON:   asJSON,
+		fromJSON: fromJSON,
+		builtin:  !noBuiltin,
+		stateDir: stateDir,
+		refresh:  refresh,
+	}, out, errOut)
 }
 
 // doScan is the read-only path, shared by `scan` and `clean --dry-run`.
-func doScan(conn connFlags, rules string, asJSON bool, fromJSON string, out, errOut io.Writer) error {
-	ruleSet, err := loadRules(rules, errOut)
+// scanOptions is everything the read-only path needs.
+type scanOptions struct {
+	conn     connFlags
+	rules    string
+	asJSON   bool
+	fromJSON string
+	builtin  bool
+	stateDir string
+	refresh  bool
+}
+
+func doScan(opt scanOptions, out, errOut io.Writer) error {
+	ruleSet, err := loadRules(rulesOptions{
+		source:   opt.rules,
+		builtin:  opt.builtin,
+		stateDir: opt.stateDir,
+		refresh:  opt.refresh,
+	}, errOut)
 	if err != nil {
 		return err
 	}
@@ -353,11 +458,11 @@ func doScan(conn connFlags, rules string, asJSON bool, fromJSON string, out, err
 	defer cancel()
 
 	var cands []candidate
-	if fromJSON != "" {
-		cands, err = scanFile(fromJSON, ruleSet, errOut)
+	if opt.fromJSON != "" {
+		cands, err = scanFile(opt.fromJSON, ruleSet, errOut)
 	} else {
 		var s settings
-		if s, err = conn.resolve(); err != nil {
+		if s, err = opt.conn.resolve(); err != nil {
 			return err
 		}
 		var client *karakeep.Client
@@ -370,7 +475,7 @@ func doScan(conn connFlags, rules string, asJSON bool, fromJSON string, out, err
 		return err
 	}
 
-	if asJSON {
+	if opt.asJSON {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		return enc.Encode(map[string]any{"candidates": toJSON(cands), "count": len(cands)})
@@ -391,11 +496,15 @@ func runClean(args []string, out, errOut io.Writer) error {
 		conn                 connFlags
 		rules                string
 		stateDir             string
+		noBuiltin            bool
+		refresh              bool
 		dryRun, yes, jsonOut bool
 	)
 	addConnFlags(fs, &conn)
-	fs.StringVar(&rules, "rules", "", "ClearURLS rules file or URL")
-	fs.StringVar(&stateDir, "state-dir", "", "directory for the undo journal")
+	fs.StringVar(&rules, "rules", "", "ClearURLS rules file, URL, or \"clearurls\"")
+	fs.StringVar(&stateDir, "state-dir", "", "directory for the journal and rules cache")
+	fs.BoolVar(&noBuiltin, "no-builtin", false, "use only the rules file, not the built-in rules")
+	fs.BoolVar(&refresh, "refresh-rules", false, "re-fetch the ClearURLS rules instead of using the cache")
 	fs.BoolVar(&dryRun, "dry-run", false, "show what would change, touch nothing")
 	fs.BoolVar(&yes, "yes", false, "apply without prompting")
 	fs.BoolVar(&yes, "y", false, "shorthand for --yes")
@@ -405,7 +514,14 @@ func runClean(args []string, out, errOut io.Writer) error {
 	}
 
 	if dryRun {
-		return doScan(conn, rules, jsonOut, "", out, errOut)
+		return doScan(scanOptions{
+			conn:     conn,
+			rules:    rules,
+			asJSON:   jsonOut,
+			builtin:  !noBuiltin,
+			stateDir: stateDir,
+			refresh:  refresh,
+		}, out, errOut)
 	}
 
 	s, err := conn.resolve()
@@ -416,7 +532,12 @@ func runClean(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return err
 	}
-	ruleSet, err := loadRules(rules, errOut)
+	ruleSet, err := loadRules(rulesOptions{
+		source:   rules,
+		builtin:  !noBuiltin,
+		stateDir: stateDir,
+		refresh:  refresh,
+	}, errOut)
 	if err != nil {
 		return err
 	}
