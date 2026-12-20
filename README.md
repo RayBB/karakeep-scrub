@@ -11,9 +11,10 @@ with what it does with that access.
 
 - `scan` is read-only, and so is `params`. `clean --dry-run` is the same as `scan`.
 - `clean` shows each proposed change and asks `y` (yes), `n` (no), `a` (all
-  remaining) or `q` (quit). Prompts are skipped only with `--yes`/`-y` or
-  `--json`. **`clean --json` applies every change without asking**, which is
-  useful from a script and a bad idea when you meant "give me JSON output".
+  remaining) or `q` (quit). **Nothing is written without `--yes`/`-y`.**
+- `--json` changes the output format and nothing else. `clean --json` and
+  `undo --json` report the plan; add `--yes` when you actually mean it. With no
+  terminal attached and no `--yes`, the tool refuses rather than guessing.
 - Only bookmarks whose URL actually changes are written. Nothing else is patched,
   and a second run is a no-op.
 - Changes go through Karakeep's API (`PATCH /api/v1/bookmarks/{id}`), not its
@@ -89,17 +90,17 @@ karakeep-scrub version
 | `--url URL` | Karakeep base URL |
 | `--token TOKEN` | API token (see the note above) |
 | `--config PATH` | config file to read |
-| `--json` | machine-readable output; on `clean` it also skips prompts |
-| `--dry-run` | `clean` only: same as `scan` |
-| `--yes`, `-y` | `clean`/`undo` without prompts |
+| `--json` | machine-readable output; `clean`/`undo` report the plan unless `--yes` is also set |
+| `--dry-run` | `clean`/`undo` only: describe the change, write nothing |
+| `--yes`, `-y` | required to write without prompts |
+| `--journal FILE` | `undo` only: replay a specific journal |
 | `--rules SRC` | ClearURLs rules: a file path, an `https://` URL, or `clearurls` |
 | `--no-builtin` | use only the `--rules` rules |
 | `--refresh-rules` | re-fetch the cached ClearURLs rules |
-| `--also-remove LIST` | extra parameters to remove, comma separated |
+| `--remove LIST` | extra parameters to remove, comma separated |
 | `--keep LIST` | parameters to leave alone, comma separated |
 | `--from-json FILE` | `scan`/`params` only: read a saved API response |
 | `--state-dir DIR` | journal and cache directory (or `$KARAKEEP_SCRUB_STATE`) |
-| `--journal FILE` | `undo` only: replay a specific journal |
 
 ## Seeing what is in your library
 
@@ -142,8 +143,8 @@ karakeep-scrub scan --keep pointc.co:ref         # only on that host
 **2. Add something.** For parameters the rulesets do not know yet:
 
 ```sh
-karakeep-scrub clean --also-remove gca-ft,gca-ds
-karakeep-scrub clean --also-remove 'tcpalm.com:gca-ft'
+karakeep-scrub clean --remove gca-ft,gca-ds
+karakeep-scrub clean --remove 'tcpalm.com:gca-ft'
 ```
 
 **3. Make it stick.** Put the same entries in the config file, so every run

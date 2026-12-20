@@ -41,7 +41,8 @@ Cleaning flags:
   --rules PATH|URL   ClearURLS rules file (data.minify.json) to layer on the built-ins
   --dry-run          show what would change and touch nothing
   --yes, -y          apply every change without prompting
-  --json             machine-readable output
+  --json             machine-readable output; on clean/undo it reports the plan
+                     unless --yes is also given, because writes need --yes
 
 Exit status is 0 even when nothing needed cleaning; 1 on error.
 `
@@ -156,12 +157,12 @@ func resolveStateDir(flagValue string) (string, error) {
 
 // overrides merges the config file's remove/keep lists with flag values, so a
 // durable preference and a one-off experiment can be combined.
-func (c connFlags) overrides(alsoRemove, keepFlag string) (remove, keep []string) {
+func (c connFlags) overrides(removeFlag, keepFlag string) (remove, keep []string) {
 	if cfg, err := readConfig(configPath(c.config)); err == nil {
 		remove = append(remove, cfg.Remove...)
 		keep = append(keep, cfg.Keep...)
 	}
-	remove = append(remove, splitList(alsoRemove)...)
+	remove = append(remove, splitList(removeFlag)...)
 	keep = append(keep, splitList(keepFlag)...)
 	return remove, keep
 }
@@ -483,7 +484,7 @@ func runScan(args []string, out, errOut io.Writer) error {
 		asJSON     bool
 		noBuiltin  bool
 		refresh    bool
-		alsoRemove string
+		removeFlag string
 		keepFlag   string
 		fromJSON   string
 		stateDir   string
@@ -494,7 +495,7 @@ func runScan(args []string, out, errOut io.Writer) error {
 	fs.BoolVar(&asJSON, "json", false, "machine-readable output")
 	fs.BoolVar(&noBuiltin, "no-builtin", false, "use only the rules file, not the built-in rules")
 	fs.BoolVar(&refresh, "refresh-rules", false, "re-fetch the ClearURLS rules instead of using the cache")
-	fs.StringVar(&alsoRemove, "also-remove", "", "extra parameters to remove, comma separated; host:name scopes to a host")
+	fs.StringVar(&removeFlag, "remove", "", "extra parameters to remove, comma separated; host:name scopes to a host")
 	fs.StringVar(&keepFlag, "keep", "", "parameters to leave alone, comma separated; host:name scopes to a host")
 	fs.StringVar(&fromJSON, "from-json", "", "read bookmarks from a saved API response instead of the instance")
 	if stop, err := parse(fs, args); stop {
@@ -508,7 +509,7 @@ func runScan(args []string, out, errOut io.Writer) error {
 		builtin:    !noBuiltin,
 		stateDir:   stateDir,
 		refresh:    refresh,
-		alsoRemove: alsoRemove,
+		removeFlag: removeFlag,
 		keepFlag:   keepFlag,
 	}, out, errOut)
 }
@@ -523,7 +524,7 @@ type scanOptions struct {
 	builtin    bool
 	stateDir   string
 	refresh    bool
-	alsoRemove string
+	removeFlag string
 	keepFlag   string
 }
 
@@ -577,7 +578,7 @@ func runClean(args []string, out, errOut io.Writer) error {
 		stateDir             string
 		noBuiltin            bool
 		refresh              bool
-		alsoRemove           string
+		removeFlag           string
 		keepFlag             string
 		dryRun, yes, jsonOut bool
 	)
@@ -586,7 +587,7 @@ func runClean(args []string, out, errOut io.Writer) error {
 	fs.StringVar(&stateDir, "state-dir", "", "directory for the journal and rules cache")
 	fs.BoolVar(&noBuiltin, "no-builtin", false, "use only the rules file, not the built-in rules")
 	fs.BoolVar(&refresh, "refresh-rules", false, "re-fetch the ClearURLS rules instead of using the cache")
-	fs.StringVar(&alsoRemove, "also-remove", "", "extra parameters to remove, comma separated; host:name scopes to a host")
+	fs.StringVar(&removeFlag, "remove", "", "extra parameters to remove, comma separated; host:name scopes to a host")
 	fs.StringVar(&keepFlag, "keep", "", "parameters to leave alone, comma separated; host:name scopes to a host")
 	fs.BoolVar(&dryRun, "dry-run", false, "show what would change, touch nothing")
 	fs.BoolVar(&yes, "yes", false, "apply without prompting")
@@ -596,7 +597,9 @@ func runClean(args []string, out, errOut io.Writer) error {
 		return err
 	}
 
-	if dryRun {
+	// --json is an output format, not a licence to write: without --yes this is
+	// a plan, identical to scan --json. --dry-run always plans.
+	if dryRun || (jsonOut && !yes) {
 		return doScan(scanOptions{
 			conn:       conn,
 			rules:      rules,
@@ -604,7 +607,7 @@ func runClean(args []string, out, errOut io.Writer) error {
 			builtin:    !noBuiltin,
 			stateDir:   stateDir,
 			refresh:    refresh,
-			alsoRemove: alsoRemove,
+			removeFlag: removeFlag,
 			keepFlag:   keepFlag,
 		}, out, errOut)
 	}
@@ -623,7 +626,7 @@ func runClean(args []string, out, errOut io.Writer) error {
 		builtin:    !noBuiltin,
 		stateDir:   stateDir,
 		refresh:    refresh,
-		alsoRemove: alsoRemove,
+		removeFlag: removeFlag,
 		keepFlag:   keepFlag,
 	}, errOut)
 	if err != nil {
@@ -649,7 +652,10 @@ func runClean(args []string, out, errOut io.Writer) error {
 		fmt.Fprintln(out)
 	}
 
-	automatic := yes || jsonOut
+	if !yes && !isTerminal(os.Stdin) {
+		return errors.New("stdin is not a terminal: pass --yes to apply without prompting")
+	}
+	automatic := yes
 	prompt := &prompter{in: bufio.NewReader(os.Stdin), out: errOut}
 	run := journal.New(s.URL)
 
@@ -747,26 +753,42 @@ func runUndo(args []string, out, errOut io.Writer) error {
 		return nil
 	}
 
-	if !dryRun && !jsonOut {
+	// Same rule as clean: --json and --dry-run describe, they do not write.
+	if dryRun || (jsonOut && !yes) {
+		if jsonOut {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			plan := make([]map[string]string, 0, run.Len())
+			for _, e := range run.Entries {
+				plan = append(plan, map[string]string{"id": e.ID, "now": e.NewURL, "back": e.OldURL})
+			}
+			return enc.Encode(map[string]any{"journal": journalPath, "would_revert": plan, "count": run.Len()})
+		}
 		fmt.Fprintf(out, "Reverting %d change(s) from %s (%s)\n\n", run.Len(), journalPath, run.CreatedAt.Format(time.RFC3339))
 		for i, e := range run.Entries {
 			fmt.Fprintf(out, "%d. %s\n     now: %s\n   back: %s\n", i+1, host(e.NewURL), e.NewURL, e.OldURL)
 		}
-		if !yes {
-			prompt := &prompter{in: bufio.NewReader(os.Stdin), out: errOut}
-			answer, err := prompt.ask("revert all of these? [y]es [n]o: ")
-			if err != nil {
-				return err
-			}
-			if answer != "y" && answer != "a" {
-				fmt.Fprintln(out, "cancelled; nothing changed.")
-				return nil
-			}
-		}
-	}
-	if dryRun {
 		fmt.Fprintf(out, "%d change(s) would be reverted.\n", run.Len())
 		return nil
+	}
+
+	if !yes {
+		if !isTerminal(os.Stdin) {
+			return errors.New("stdin is not a terminal: pass --yes to revert without prompting")
+		}
+		fmt.Fprintf(out, "Reverting %d change(s) from %s (%s)\n\n", run.Len(), journalPath, run.CreatedAt.Format(time.RFC3339))
+		for i, e := range run.Entries {
+			fmt.Fprintf(out, "%d. %s\n     now: %s\n   back: %s\n", i+1, host(e.NewURL), e.NewURL, e.OldURL)
+		}
+		prompt := &prompter{in: bufio.NewReader(os.Stdin), out: errOut}
+		answer, err := prompt.ask("revert all of these? [y]es [n]o: ")
+		if err != nil {
+			return err
+		}
+		if answer != "y" && answer != "a" {
+			fmt.Fprintln(out, "cancelled; nothing changed.")
+			return nil
+		}
 	}
 
 	s, err := conn.resolve()

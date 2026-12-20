@@ -33,14 +33,14 @@ func runParams(args []string, out, errOut io.Writer) error {
 	var (
 		conn               connFlags
 		rules              string
-		alsoRemove, keep   string
+		removeFlag, keep   string
 		stateDir, fromJSON string
 		noBuiltin, refresh bool
 		asJSON             bool
 	)
 	addConnFlags(fs, &conn)
 	fs.StringVar(&rules, "rules", "", `ClearURLS rules file, URL, or "clearurls"`)
-	fs.StringVar(&alsoRemove, "also-remove", "", "extra parameters to remove, comma separated; host:name scopes to a host")
+	fs.StringVar(&removeFlag, "remove", "", "extra parameters to remove, comma separated; host:name scopes to a host")
 	fs.StringVar(&keep, "keep", "", "parameters to leave alone, comma separated; host:name scopes to a host")
 	fs.StringVar(&stateDir, "state-dir", "", "directory for the rules cache")
 	fs.StringVar(&fromJSON, "from-json", "", "read bookmarks from a saved API response")
@@ -58,7 +58,7 @@ func runParams(args []string, out, errOut io.Writer) error {
 		builtin:    !noBuiltin,
 		stateDir:   stateDir,
 		refresh:    refresh,
-		alsoRemove: alsoRemove,
+		removeFlag: removeFlag,
 		keepFlag:   keep,
 	}
 	ruleSet, err := loadRulesFor(opt, errOut)
@@ -201,7 +201,7 @@ func loadBookmarks(ctx context.Context, opt scanOptions, errOut io.Writer) ([]ka
 // loadRulesFor builds the ruleset for a command, folding in the config file's
 // remove/keep lists and the command-line equivalents.
 func loadRulesFor(opt scanOptions, errOut io.Writer) (*clean.Rules, error) {
-	remove, keep := opt.conn.overrides(opt.alsoRemove, opt.keepFlag)
+	remove, keep := opt.conn.overrides(opt.removeFlag, opt.keepFlag)
 	return loadRules(rulesOptions{
 		source:   opt.rules,
 		builtin:  opt.builtin,

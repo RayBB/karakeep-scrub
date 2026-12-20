@@ -522,7 +522,7 @@ func TestKeepStopsCleaning(t *testing.T) {
 
 func TestAlsoRemoveAddsParameters(t *testing.T) {
 	_, url := startFake(t)
-	out, _, err := doRun(t, "scan", "--url", url, "--token", "tok", "--json", "--also-remove", "id")
+	out, _, err := doRun(t, "scan", "--url", url, "--token", "tok", "--json", "--remove", "id")
 	if err != nil {
 		t.Fatalf("scan error = %v", err)
 	}
@@ -543,7 +543,7 @@ func TestAlsoRemoveAddsParameters(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Errorf("--also-remove id did not flag the clean bookmark: %s", out)
+		t.Errorf("--remove id did not flag the clean bookmark: %s", out)
 	}
 }
 
@@ -565,5 +565,82 @@ func TestConfigOverrides(t *testing.T) {
 	}
 	if byName["id"] != "built-in" {
 		t.Errorf("config remove not applied: id verdict = %q", byName["id"])
+	}
+}
+
+// Writes require --yes. --json is an output format, so on its own it must plan
+// and not touch anything, and a run with no terminal must refuse rather than
+// guess an answer.
+func TestCleanJSONWithoutYesOnlyPlans(t *testing.T) {
+	fake, url := startFake(t)
+	out, _, err := doRun(t, "clean", "--url", url, "--token", "tok", "--json")
+	if err != nil {
+		t.Fatalf("clean --json error = %v", err)
+	}
+	if fake.patches != 0 {
+		t.Errorf("clean --json wrote %d changes without --yes", fake.patches)
+	}
+	if !strings.Contains(out, "candidates") {
+		t.Errorf("expected a plan, got: %s", out)
+	}
+}
+
+func TestCleanJSONWithYesWrites(t *testing.T) {
+	fake, url := startFake(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	out, _, err := doRun(t, "clean", "--url", url, "--token", "tok", "--yes", "--json")
+	if err != nil {
+		t.Fatalf("clean --yes --json error = %v", err)
+	}
+	if fake.patches != 1 {
+		t.Fatalf("patches = %d, want 1", fake.patches)
+	}
+	if !strings.Contains(out, "applied") {
+		t.Errorf("expected an applied summary, got: %s", out)
+	}
+}
+
+func TestCleanRefusesWithoutTerminal(t *testing.T) {
+	fake, url := startFake(t)
+	_, _, err := doRun(t, "clean", "--url", url, "--token", "tok")
+	if err == nil {
+		t.Fatal("clean should refuse to prompt when stdin is not a terminal")
+	}
+	if !strings.Contains(err.Error(), "--yes") {
+		t.Errorf("error should point at --yes, got: %v", err)
+	}
+	if fake.patches != 0 {
+		t.Errorf("patches = %d, want 0", fake.patches)
+	}
+}
+
+func TestUndoJSONWithoutYesOnlyPlans(t *testing.T) {
+	fake, url := startFake(t)
+	stateDir := t.TempDir()
+	if _, _, err := doRun(t, "clean", "--url", url, "--token", "tok", "--yes", "--state-dir", stateDir); err != nil {
+		t.Fatalf("clean error = %v", err)
+	}
+	patched := fake.patches
+
+	out, _, err := doRun(t, "undo", "--url", url, "--token", "tok", "--json", "--state-dir", stateDir)
+	if err != nil {
+		t.Fatalf("undo --json error = %v", err)
+	}
+	if fake.patches != patched {
+		t.Errorf("undo --json reverted without --yes (%d -> %d patches)", patched, fake.patches)
+	}
+	if !strings.Contains(out, "would_revert") {
+		t.Errorf("expected a plan, got: %s", out)
+	}
+}
+
+func TestUndoRefusesWithoutTerminal(t *testing.T) {
+	_, url := startFake(t)
+	stateDir := t.TempDir()
+	if _, _, err := doRun(t, "clean", "--url", url, "--token", "tok", "--yes", "--state-dir", stateDir); err != nil {
+		t.Fatalf("clean error = %v", err)
+	}
+	if _, _, err := doRun(t, "undo", "--url", url, "--token", "tok", "--state-dir", stateDir); err == nil {
+		t.Fatal("undo should refuse to prompt when stdin is not a terminal")
 	}
 }
