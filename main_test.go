@@ -443,3 +443,127 @@ func TestRulesAliasEndToEnd(t *testing.T) {
 		t.Errorf("new_url = %q, want %q", got.Candidates[0].NewURL, want)
 	}
 }
+
+func paramsJSON(t *testing.T, args ...string) []struct {
+	Param   string   `json:"param"`
+	Count   int      `json:"count"`
+	Verdict string   `json:"verdict"`
+	Hosts   []string `json:"hosts"`
+} {
+	t.Helper()
+	out, _, err := doRun(t, args...)
+	if err != nil {
+		t.Fatalf("run error = %v", err)
+	}
+	var got struct {
+		Parameters []struct {
+			Param   string   `json:"param"`
+			Count   int      `json:"count"`
+			Verdict string   `json:"verdict"`
+			Hosts   []string `json:"hosts"`
+		} `json:"parameters"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("bad json: %v\n%s", err, out)
+	}
+	return got.Parameters
+}
+
+func TestParamsListsEverythingWithVerdicts(t *testing.T) {
+	_, url := startFake(t)
+	rows := paramsJSON(t, "params", "--url", url, "--token", "tok", "--json")
+
+	byName := map[string]string{}
+	for _, r := range rows {
+		byName[r.Param] = r.Verdict
+	}
+	if len(rows) != 3 {
+		t.Fatalf("expected 3 parameters, got %d: %+v", len(rows), rows)
+	}
+	if byName["utm_source"] != "built-in" {
+		t.Errorf("utm_source verdict = %q", byName["utm_source"])
+	}
+	if byName["post_id"] != "built-in (host rule)" {
+		t.Errorf("post_id verdict = %q", byName["post_id"])
+	}
+	if byName["id"] != "kept" {
+		t.Errorf("id verdict = %q, want kept", byName["id"])
+	}
+}
+
+func TestParamsReflectsKeepFlag(t *testing.T) {
+	_, url := startFake(t)
+	rows := paramsJSON(t, "params", "--url", url, "--token", "tok", "--json", "--keep", "utm_source")
+	for _, r := range rows {
+		if r.Param == "utm_source" && r.Verdict != "kept" {
+			t.Errorf("utm_source verdict = %q after --keep, want kept", r.Verdict)
+		}
+	}
+}
+
+func TestKeepStopsCleaning(t *testing.T) {
+	fake, url := startFake(t)
+	out, _, err := doRun(t, "scan", "--url", url, "--token", "tok", "--json",
+		"--keep", "utm_source,post_id")
+	if err != nil {
+		t.Fatalf("scan error = %v", err)
+	}
+	var got struct {
+		Count int `json:"count"`
+	}
+	json.Unmarshal([]byte(out), &got)
+	if got.Count != 0 {
+		t.Errorf("--keep did not protect the bookmark: %d candidates", got.Count)
+	}
+	if fake.patches != 0 {
+		t.Errorf("scan must not patch, patches = %d", fake.patches)
+	}
+}
+
+func TestAlsoRemoveAddsParameters(t *testing.T) {
+	_, url := startFake(t)
+	out, _, err := doRun(t, "scan", "--url", url, "--token", "tok", "--json", "--also-remove", "id")
+	if err != nil {
+		t.Fatalf("scan error = %v", err)
+	}
+	var got struct {
+		Candidates []struct {
+			ID     string `json:"id"`
+			NewURL string `json:"new_url"`
+		} `json:"candidates"`
+	}
+	json.Unmarshal([]byte(out), &got)
+	found := false
+	for _, c := range got.Candidates {
+		if c.ID == "clean" {
+			found = true
+			if want := "https://example.com/fine"; c.NewURL != want {
+				t.Errorf("new_url = %q, want %q", c.NewURL, want)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("--also-remove id did not flag the clean bookmark: %s", out)
+	}
+}
+
+func TestConfigOverrides(t *testing.T) {
+	_, url := startFake(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cfg := `{"keep": ["utm_source", "post_id"], "remove": ["id"]}`
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rows := paramsJSON(t, "params", "--config", cfgPath, "--url", url, "--token", "tok", "--json")
+
+	byName := map[string]string{}
+	for _, r := range rows {
+		byName[r.Param] = r.Verdict
+	}
+	if byName["utm_source"] != "kept" || byName["post_id"] != "kept" {
+		t.Errorf("config keep not applied: %v", byName)
+	}
+	if byName["id"] != "built-in" {
+		t.Errorf("config remove not applied: id verdict = %q", byName["id"])
+	}
+}

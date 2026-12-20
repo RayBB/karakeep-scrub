@@ -63,6 +63,8 @@ func run(args []string, out, errOut io.Writer) error {
 		return runScan(args[1:], out, errOut)
 	case "clean":
 		return runClean(args[1:], out, errOut)
+	case "params":
+		return runParams(args[1:], out, errOut)
 	case "undo":
 		return runUndo(args[1:], out, errOut)
 	case "version", "--version", "-v":
@@ -101,8 +103,10 @@ func addConnFlags(fs *flag.FlagSet, c *connFlags) {
 }
 
 type settings struct {
-	URL   string `json:"url"`
-	Token string `json:"token"`
+	URL    string   `json:"url"`
+	Token  string   `json:"token"`
+	Remove []string `json:"remove,omitempty"`
+	Keep   []string `json:"keep,omitempty"`
 }
 
 // resolve applies the documented precedence: flag, then environment, then the
@@ -150,6 +154,64 @@ func resolveStateDir(flagValue string) (string, error) {
 	return journal.Dir()
 }
 
+// overrides merges the config file's remove/keep lists with flag values, so a
+// durable preference and a one-off experiment can be combined.
+func (c connFlags) overrides(alsoRemove, keepFlag string) (remove, keep []string) {
+	if cfg, err := readConfig(configPath(c.config)); err == nil {
+		remove = append(remove, cfg.Remove...)
+		keep = append(keep, cfg.Keep...)
+	}
+	remove = append(remove, splitList(alsoRemove)...)
+	keep = append(keep, splitList(keepFlag)...)
+	return remove, keep
+}
+
+// configPath resolves the config file location once, so callers do not each
+// duplicate the default.
+func configPath(explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	return defaultConfigPath()
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// splitScoped reads a "host:name" entry. A bare name applies everywhere.
+func splitScoped(entry string) (host, name string, scoped bool) {
+	if i := strings.Index(entry, ":"); i > 0 {
+		return entry[:i], entry[i+1:], true
+	}
+	return "", entry, false
+}
+
+// applyOverrides turns user-supplied remove/keep entries into rules. Keep wins
+// over every other rule at Apply time, including a ClearURLS provider.
+func applyOverrides(rules *clean.Rules, remove, keep []string) {
+	for _, entry := range keep {
+		if host, name, scoped := splitScoped(entry); scoped {
+			rules.AddKeepHost(host, name)
+		} else {
+			rules.AddKeep(name)
+		}
+	}
+	for _, entry := range remove {
+		if host, name, scoped := splitScoped(entry); scoped {
+			rules.AddHostParams(host, name)
+		} else {
+			rules.AddParam(name)
+		}
+	}
+}
+
 func defaultConfigPath() string {
 	dir, err := os.UserConfigDir()
 	if err != nil {
@@ -183,10 +245,12 @@ var clearURLSRulesURL = "https://raw.githubusercontent.com/ClearURLs/Rules/maste
 
 // rulesOptions says which rules to load and where a fetched ruleset is cached.
 type rulesOptions struct {
-	source   string // a path, an https URL, or "clearurls" for the upstream ruleset
-	builtin  bool   // include the built-in rules
-	stateDir string // cache location for the "clearurls" alias
-	refresh  bool   // ignore a fresh cache and re-fetch
+	source   string   // a path, an https URL, or "clearurls" for the upstream ruleset
+	builtin  bool     // include the built-in rules
+	stateDir string   // cache location for the "clearurls" alias
+	refresh  bool     // ignore a fresh cache and re-fetch
+	remove   []string // user-supplied parameters to remove ("name" or "host:name")
+	keep     []string // user-supplied parameters to protect
 }
 
 func loadRules(opt rulesOptions, errOut io.Writer) (*clean.Rules, error) {
@@ -196,6 +260,7 @@ func loadRules(opt rulesOptions, errOut io.Writer) (*clean.Rules, error) {
 	} else {
 		rules = clean.Empty()
 	}
+	applyOverrides(rules, opt.remove, opt.keep)
 	if opt.source == "" {
 		return rules, nil
 	}
@@ -378,18 +443,9 @@ func discover(ctx context.Context, client *karakeep.Client, rules *clean.Rules, 
 // scanFile audits a saved Karakeep API response offline. The file may be the
 // paged list response ({"bookmarks": [...]}) or a bare JSON array of bookmarks.
 func scanFile(path string, rules *clean.Rules, errOut io.Writer) ([]candidate, error) {
-	data, err := os.ReadFile(path)
+	bookmarks, err := readBookmarksFile(path, errOut)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
-	}
-	var bookmarks []karakeep.Bookmark
-	var paged struct {
-		Bookmarks []karakeep.Bookmark `json:"bookmarks"`
-	}
-	if err := json.Unmarshal(data, &paged); err == nil && paged.Bookmarks != nil {
-		bookmarks = paged.Bookmarks
-	} else if err := json.Unmarshal(data, &bookmarks); err != nil {
-		return nil, fmt.Errorf("parse %s: expected a list of bookmarks: %w", path, err)
+		return nil, err
 	}
 	cands, skipped := findCandidates(bookmarks, rules)
 	if skipped > 0 {
@@ -398,17 +454,39 @@ func scanFile(path string, rules *clean.Rules, errOut io.Writer) ([]candidate, e
 	return cands, nil
 }
 
+// readBookmarksFile loads a saved Karakeep API response: either the paged list
+// response ({"bookmarks": [...]}) or a bare array of bookmarks.
+func readBookmarksFile(path string, errOut io.Writer) ([]karakeep.Bookmark, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	var paged struct {
+		Bookmarks []karakeep.Bookmark `json:"bookmarks"`
+	}
+	if err := json.Unmarshal(data, &paged); err == nil && paged.Bookmarks != nil {
+		return paged.Bookmarks, nil
+	}
+	var bookmarks []karakeep.Bookmark
+	if err := json.Unmarshal(data, &bookmarks); err != nil {
+		return nil, fmt.Errorf("parse %s: expected a list of bookmarks: %w", path, err)
+	}
+	return bookmarks, nil
+}
+
 func runScan(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var (
-		conn      connFlags
-		rules     string
-		asJSON    bool
-		noBuiltin bool
-		refresh   bool
-		fromJSON  string
-		stateDir  string
+		conn       connFlags
+		rules      string
+		asJSON     bool
+		noBuiltin  bool
+		refresh    bool
+		alsoRemove string
+		keepFlag   string
+		fromJSON   string
+		stateDir   string
 	)
 	addConnFlags(fs, &conn)
 	fs.StringVar(&rules, "rules", "", "ClearURLS rules file, URL, or \"clearurls\"")
@@ -416,40 +494,41 @@ func runScan(args []string, out, errOut io.Writer) error {
 	fs.BoolVar(&asJSON, "json", false, "machine-readable output")
 	fs.BoolVar(&noBuiltin, "no-builtin", false, "use only the rules file, not the built-in rules")
 	fs.BoolVar(&refresh, "refresh-rules", false, "re-fetch the ClearURLS rules instead of using the cache")
+	fs.StringVar(&alsoRemove, "also-remove", "", "extra parameters to remove, comma separated; host:name scopes to a host")
+	fs.StringVar(&keepFlag, "keep", "", "parameters to leave alone, comma separated; host:name scopes to a host")
 	fs.StringVar(&fromJSON, "from-json", "", "read bookmarks from a saved API response instead of the instance")
 	if stop, err := parse(fs, args); stop {
 		return err
 	}
 	return doScan(scanOptions{
-		conn:     conn,
-		rules:    rules,
-		asJSON:   asJSON,
-		fromJSON: fromJSON,
-		builtin:  !noBuiltin,
-		stateDir: stateDir,
-		refresh:  refresh,
+		conn:       conn,
+		rules:      rules,
+		asJSON:     asJSON,
+		fromJSON:   fromJSON,
+		builtin:    !noBuiltin,
+		stateDir:   stateDir,
+		refresh:    refresh,
+		alsoRemove: alsoRemove,
+		keepFlag:   keepFlag,
 	}, out, errOut)
 }
 
 // doScan is the read-only path, shared by `scan` and `clean --dry-run`.
 // scanOptions is everything the read-only path needs.
 type scanOptions struct {
-	conn     connFlags
-	rules    string
-	asJSON   bool
-	fromJSON string
-	builtin  bool
-	stateDir string
-	refresh  bool
+	conn       connFlags
+	rules      string
+	asJSON     bool
+	fromJSON   string
+	builtin    bool
+	stateDir   string
+	refresh    bool
+	alsoRemove string
+	keepFlag   string
 }
 
 func doScan(opt scanOptions, out, errOut io.Writer) error {
-	ruleSet, err := loadRules(rulesOptions{
-		source:   opt.rules,
-		builtin:  opt.builtin,
-		stateDir: opt.stateDir,
-		refresh:  opt.refresh,
-	}, errOut)
+	ruleSet, err := loadRulesFor(opt, errOut)
 	if err != nil {
 		return err
 	}
@@ -498,6 +577,8 @@ func runClean(args []string, out, errOut io.Writer) error {
 		stateDir             string
 		noBuiltin            bool
 		refresh              bool
+		alsoRemove           string
+		keepFlag             string
 		dryRun, yes, jsonOut bool
 	)
 	addConnFlags(fs, &conn)
@@ -505,6 +586,8 @@ func runClean(args []string, out, errOut io.Writer) error {
 	fs.StringVar(&stateDir, "state-dir", "", "directory for the journal and rules cache")
 	fs.BoolVar(&noBuiltin, "no-builtin", false, "use only the rules file, not the built-in rules")
 	fs.BoolVar(&refresh, "refresh-rules", false, "re-fetch the ClearURLS rules instead of using the cache")
+	fs.StringVar(&alsoRemove, "also-remove", "", "extra parameters to remove, comma separated; host:name scopes to a host")
+	fs.StringVar(&keepFlag, "keep", "", "parameters to leave alone, comma separated; host:name scopes to a host")
 	fs.BoolVar(&dryRun, "dry-run", false, "show what would change, touch nothing")
 	fs.BoolVar(&yes, "yes", false, "apply without prompting")
 	fs.BoolVar(&yes, "y", false, "shorthand for --yes")
@@ -515,12 +598,14 @@ func runClean(args []string, out, errOut io.Writer) error {
 
 	if dryRun {
 		return doScan(scanOptions{
-			conn:     conn,
-			rules:    rules,
-			asJSON:   jsonOut,
-			builtin:  !noBuiltin,
-			stateDir: stateDir,
-			refresh:  refresh,
+			conn:       conn,
+			rules:      rules,
+			asJSON:     jsonOut,
+			builtin:    !noBuiltin,
+			stateDir:   stateDir,
+			refresh:    refresh,
+			alsoRemove: alsoRemove,
+			keepFlag:   keepFlag,
 		}, out, errOut)
 	}
 
@@ -532,11 +617,14 @@ func runClean(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return err
 	}
-	ruleSet, err := loadRules(rulesOptions{
-		source:   rules,
-		builtin:  !noBuiltin,
-		stateDir: stateDir,
-		refresh:  refresh,
+	ruleSet, err := loadRulesFor(scanOptions{
+		conn:       conn,
+		rules:      rules,
+		builtin:    !noBuiltin,
+		stateDir:   stateDir,
+		refresh:    refresh,
+		alsoRemove: alsoRemove,
+		keepFlag:   keepFlag,
 	}, errOut)
 	if err != nil {
 		return err

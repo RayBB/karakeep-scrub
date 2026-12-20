@@ -17,6 +17,8 @@ type Rules struct {
 	params    map[string]bool            // exact parameter names, lowercased
 	prefixes  []string                   // parameter name prefixes, lowercased
 	hosts     map[string]map[string]bool // host suffix -> parameter names
+	keep      map[string]bool            // parameters the user wants left alone
+	keepHosts map[string]map[string]bool // host suffix -> parameters left alone
 	providers []*Provider                // ClearURLs-style rules, matched on the whole URL
 }
 
@@ -96,7 +98,91 @@ func Default() *Rules {
 // Empty returns a ruleset with nothing in it, so callers can run a rules file
 // (ClearURLS, say) on its own without the built-in defaults.
 func Empty() *Rules {
-	return &Rules{params: map[string]bool{}, hosts: map[string]map[string]bool{}}
+	return &Rules{
+		params:    map[string]bool{},
+		hosts:     map[string]map[string]bool{},
+		keep:      map[string]bool{},
+		keepHosts: map[string]map[string]bool{},
+	}
+}
+
+// AddKeep protects parameters from removal, regardless of which rule would have
+// removed them. This is the escape hatch for a site where a "tracking"
+// parameter turns out to be load-bearing.
+func (r *Rules) AddKeep(params ...string) {
+	if r.keep == nil {
+		r.keep = map[string]bool{}
+	}
+	for _, p := range params {
+		r.keep[strings.ToLower(strings.TrimSpace(p))] = true
+	}
+}
+
+// AddKeepHost protects parameters from removal on one host and its subdomains.
+func (r *Rules) AddKeepHost(host string, params ...string) {
+	if r.keepHosts == nil {
+		r.keepHosts = map[string]map[string]bool{}
+	}
+	host = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(host), "www."))
+	set, ok := r.keepHosts[host]
+	if !ok {
+		set = map[string]bool{}
+		r.keepHosts[host] = set
+	}
+	for _, p := range params {
+		set[strings.ToLower(strings.TrimSpace(p))] = true
+	}
+}
+
+// kept reports whether the user has protected this parameter on this host.
+func (r *Rules) kept(host, name string) bool {
+	if r.keep[name] {
+		return true
+	}
+	for key, set := range r.keepHosts {
+		if (host == key || strings.HasSuffix(host, "."+key)) && set[name] {
+			return true
+		}
+	}
+	return false
+}
+
+// Reason says why a parameter would be removed from raw, for the "params"
+// inventory. It returns "" when the parameter would be kept. Provider reasons
+// name the ClearURLs provider, so it is obvious which engine would act.
+func (r *Rules) Reason(raw, name string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	lower := strings.ToLower(name)
+	if r.kept(host, lower) {
+		return ""
+	}
+	switch {
+	case r.params[lower]:
+		return "built-in"
+	case hasPrefix(lower, r.prefixes):
+		return "built-in"
+	case r.hostParams(host)[lower]:
+		return "built-in (host rule)"
+	}
+	for _, p := range r.providers {
+		if p.pattern == nil || !p.pattern.MatchString(raw) || exempt(p, raw) {
+			continue
+		}
+		for _, rule := range p.rules {
+			subject := name
+			if rule.segment {
+				subject = name + "="
+			}
+			if rule.re.MatchString(subject) {
+				return "ClearURLs: " + p.Name
+			}
+		}
+	}
+	return ""
 }
 
 // AddHostParams scopes extra tracking parameter names to a host and its
@@ -189,6 +275,10 @@ func (r *Rules) Apply(raw string) (string, []string, error) {
 		decoded := decode(name)
 		lower := strings.ToLower(decoded)
 
+		if r.kept(host, lower) {
+			kept = append(kept, seg)
+			continue
+		}
 		switch {
 		case r.params[lower], hostParams[lower], hasPrefix(lower, r.prefixes), matchesProviderRule(matched, decoded, seg):
 			removed = append(removed, decoded)

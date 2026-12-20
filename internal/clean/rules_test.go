@@ -277,3 +277,73 @@ func TestClearURLSRulesMatchWholeParameterName(t *testing.T) {
 		t.Errorf("removed = %v, want si and kw", gone)
 	}
 }
+
+func TestKeepOverridesEveryRule(t *testing.T) {
+	r := Default()
+	r.AddKeep("utm_source")
+	got, gone, err := r.Apply("https://example.com/?utm_source=x&fbclid=y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "https://example.com/?utm_source=x"; got != want {
+		t.Errorf("got %q, want %q (removed %v)", got, want, gone)
+	}
+}
+
+func TestKeepHostIsScoped(t *testing.T) {
+	r := Default()
+	r.AddKeepHost("substack.com", "r")
+	got, _, err := r.Apply("https://foo.substack.com/p/x?r=1&post_id=2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "https://foo.substack.com/p/x?r=1"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	// The same name elsewhere is still stripped only if a rule says so; here it
+	// must not be stripped by the substack-scoped keep leaking out.
+	got, _, err = r.Apply("https://other.test/?r=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "https://other.test/?r=1"; got != want {
+		t.Errorf("keep leaked to another host: got %q", got)
+	}
+}
+
+func TestKeepBeatsRulesFile(t *testing.T) {
+	doc := []byte(`{"providers":{"T":{"urlPattern":"t\\.test","rules":["kw"]}}}`)
+	providers, _, err := LoadClearURLS(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Default()
+	r.AddProviders(providers...)
+	r.AddKeep("kw")
+
+	got, _, err := r.Apply("https://t.test/?kw=x&si=y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "https://t.test/?kw=x&si=y"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestReason(t *testing.T) {
+	r := Default()
+	r.AddKeep("kept")
+
+	cases := []struct{ raw, name, want string }{
+		{"https://example.com/?utm_source=a", "utm_source", "built-in"},
+		{"https://example.com/?fbclid=a", "fbclid", "built-in"},
+		{"https://foo.substack.com/p/x?r=1", "r", "built-in (host rule)"},
+		{"https://example.com/?q=1", "q", ""},
+		{"https://example.com/?kept=1", "kept", ""},
+	}
+	for _, tc := range cases {
+		if got := r.Reason(tc.raw, tc.name); got != tc.want {
+			t.Errorf("Reason(%q, %q) = %q, want %q", tc.raw, tc.name, got, tc.want)
+		}
+	}
+}
