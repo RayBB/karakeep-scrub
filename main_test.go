@@ -1,0 +1,262 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/RayBB/karakeep-scrub/internal/journal"
+)
+
+// fakeKarakeep serves a tiny library and records PATCH calls.
+type fakeKarakeep struct {
+	mu      sync.Mutex
+	urls    map[string]string // bookmark id -> current url
+	order   []string
+	patches int
+}
+
+func newFake(bookmarks map[string]string, order []string) *fakeKarakeep {
+	return &fakeKarakeep{urls: bookmarks, order: order}
+}
+
+func (f *fakeKarakeep) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.Header.Get("Authorization") != "Bearer tok" {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/bookmarks":
+		type content struct {
+			Type string `json:"type"`
+			URL  string `json:"url"`
+		}
+		type bm struct {
+			ID      string  `json:"id"`
+			Content content `json:"content"`
+		}
+		out := struct {
+			Bookmarks []bm `json:"bookmarks"`
+		}{}
+		for _, id := range f.order {
+			out.Bookmarks = append(out.Bookmarks, bm{ID: id, Content: content{Type: "link", URL: f.urls[id]}})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(out)
+
+	case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/api/v1/bookmarks/"):
+		var body map[string]string
+		json.NewDecoder(r.Body).Decode(&body)
+		id := strings.TrimPrefix(r.URL.Path, "/api/v1/bookmarks/")
+		if _, ok := f.urls[id]; !ok {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		f.urls[id] = body["url"]
+		f.patches++
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"`+id+`","content":{"type":"link","url":"`+body["url"]+`"}}`)
+
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func startFake(t *testing.T) (*fakeKarakeep, string) {
+	t.Helper()
+	fake := newFake(
+		map[string]string{
+			"dirty": "https://supernuclear.substack.com/p/radish-is-sold?utm_source=email&post_id=1",
+			"clean": "https://example.com/fine?id=7",
+		},
+		[]string{"dirty", "clean"},
+	)
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	return fake, srv.URL
+}
+
+func doRun(t *testing.T, args ...string) (string, string, error) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	err := run(args, &out, &errOut)
+	return out.String(), errOut.String(), err
+}
+
+func TestScanJSON(t *testing.T) {
+	_, url := startFake(t)
+	out, _, err := doRun(t, "scan", "--url", url, "--token", "tok", "--json")
+	if err != nil {
+		t.Fatalf("scan error = %v", err)
+	}
+
+	var got struct {
+		Count      int `json:"count"`
+		Candidates []struct {
+			ID      string   `json:"id"`
+			OldURL  string   `json:"old_url"`
+			NewURL  string   `json:"new_url"`
+			Removed []string `json:"removed"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("bad json: %v\n%s", err, out)
+	}
+	if got.Count != 1 || len(got.Candidates) != 1 {
+		t.Fatalf("count = %d, candidates = %d", got.Count, len(got.Candidates))
+	}
+	c := got.Candidates[0]
+	if c.ID != "dirty" {
+		t.Errorf("id = %q", c.ID)
+	}
+	if want := "https://supernuclear.substack.com/p/radish-is-sold"; c.NewURL != want {
+		t.Errorf("new_url = %q, want %q", c.NewURL, want)
+	}
+	if len(c.Removed) != 2 {
+		t.Errorf("removed = %v", c.Removed)
+	}
+}
+
+func TestCleanThenUndo(t *testing.T) {
+	fake, url := startFake(t)
+	stateDir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateDir)
+
+	out, _, err := doRun(t, "clean", "--url", url, "--token", "tok", "--yes")
+	if err != nil {
+		t.Fatalf("clean error = %v\n%s", err, out)
+	}
+	if fake.patches != 1 {
+		t.Fatalf("patches = %d, want 1", fake.patches)
+	}
+	if want := "https://supernuclear.substack.com/p/radish-is-sold"; fake.urls["dirty"] != want {
+		t.Errorf("url after clean = %q, want %q", fake.urls["dirty"], want)
+	}
+	if !strings.Contains(out, "cleaned 1") {
+		t.Errorf("summary missing: %s", out)
+	}
+
+	path, err := journal.Latest(filepath.Join(stateDir, "karakeep-scrub"))
+	if err != nil {
+		t.Fatalf("no journal written: %v", err)
+	}
+	jr, err := journal.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jr.Len() != 1 || jr.Entries[0].ID != "dirty" {
+		t.Fatalf("journal = %+v", jr.Entries)
+	}
+
+	// Undo restores the original URL.
+	out, _, err = doRun(t, "undo", "--journal", path, "--url", url, "--token", "tok", "--yes")
+	if err != nil {
+		t.Fatalf("undo error = %v\n%s", err, out)
+	}
+	if want := "https://supernuclear.substack.com/p/radish-is-sold?utm_source=email&post_id=1"; fake.urls["dirty"] != want {
+		t.Errorf("url after undo = %q, want %q", fake.urls["dirty"], want)
+	}
+}
+
+func TestCleanIsIdempotent(t *testing.T) {
+	_, url := startFake(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if _, _, err := doRun(t, "clean", "--url", url, "--token", "tok", "--yes"); err != nil {
+		t.Fatalf("first clean error = %v", err)
+	}
+	out, _, err := doRun(t, "clean", "--url", url, "--token", "tok", "--yes")
+	if err != nil {
+		t.Fatalf("second clean error = %v", err)
+	}
+	if !strings.Contains(out, "Nothing to clean") {
+		t.Errorf("second run should be a no-op, got: %s", out)
+	}
+}
+
+func TestDryRunChangesNothing(t *testing.T) {
+	fake, url := startFake(t)
+	out, _, err := doRun(t, "clean", "--dry-run", "--url", url, "--token", "tok")
+	if err != nil {
+		t.Fatalf("dry run error = %v", err)
+	}
+	if fake.patches != 0 {
+		t.Errorf("dry run patched %d bookmarks", fake.patches)
+	}
+	if !strings.Contains(out, "would change") {
+		t.Errorf("dry run output: %s", out)
+	}
+}
+
+func TestRulesFromFile(t *testing.T) {
+	_, url := startFake(t)
+	rulesPath := filepath.Join(t.TempDir(), "rules.json")
+	doc := `{"Example": {"urlPattern": "example\\.com", "rawRules": ["[?&]id=7"]}}`
+	if err := os.WriteFile(rulesPath, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := doRun(t, "scan", "--url", url, "--token", "tok", "--rules", rulesPath, "--json")
+	if err != nil {
+		t.Fatalf("scan error = %v", err)
+	}
+	var got struct {
+		Candidates []struct {
+			ID     string `json:"id"`
+			NewURL string `json:"new_url"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	// The provider's rawRule removes ?id=7 from the clean bookmark, so it now
+	// shows up as a candidate too.
+	found := false
+	for _, c := range got.Candidates {
+		if c.ID == "clean" {
+			found = true
+			if want := "https://example.com/fine"; c.NewURL != want {
+				t.Errorf("new_url = %q, want %q", c.NewURL, want)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("provider rule did not match: %s", out)
+	}
+}
+
+func TestUnknownCommand(t *testing.T) {
+	if _, _, err := doRun(t, "frobnicate"); err == nil {
+		t.Fatal("expected an error for an unknown command")
+	}
+}
+
+func TestMissingCredentials(t *testing.T) {
+	t.Setenv("KARAKEEP_URL", "")
+	t.Setenv("KARAKEEP_TOKEN", "")
+	t.Setenv("HOME", t.TempDir()) // no config file here
+	_, _, err := doRun(t, "scan", "--url", "https://k.test")
+	if err == nil || !strings.Contains(err.Error(), "token") {
+		t.Fatalf("err = %v, want a missing-token error", err)
+	}
+}
+
+func TestCredentialsFromEnvironment(t *testing.T) {
+	_, url := startFake(t)
+	t.Setenv("KARAKEEP_URL", url)
+	t.Setenv("KARAKEEP_TOKEN", "tok")
+	out, _, err := doRun(t, "scan", "--json")
+	if err != nil {
+		t.Fatalf("scan error = %v", err)
+	}
+	if !strings.Contains(out, "supernuclear") {
+		t.Errorf("unexpected output: %s", out)
+	}
+}

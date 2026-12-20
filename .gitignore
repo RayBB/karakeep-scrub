@@ -1,0 +1,9 @@
+# built binary
+/karakeep-scrub
+/dist/
+
+# editor / OS noise
+.DS_Store
+*.swp
+.idea/
+.vscode/
