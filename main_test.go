@@ -260,3 +260,62 @@ func TestCredentialsFromEnvironment(t *testing.T) {
 		t.Errorf("unexpected output: %s", out)
 	}
 }
+
+func TestStateDirFlagControlsJournal(t *testing.T) {
+	fake, url := startFake(t)
+	// The platform default points somewhere else, so finding the journal in our
+	// own directory proves the flag is what decided the location.
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	stateDir := t.TempDir()
+
+	if _, _, err := doRun(t, "clean", "--url", url, "--token", "tok", "--yes", "--state-dir", stateDir); err != nil {
+		t.Fatalf("clean error = %v", err)
+	}
+	path, err := journal.Latest(stateDir)
+	if err != nil {
+		t.Fatalf("no journal in --state-dir: %v", err)
+	}
+
+	// And undo finds it there without being told the exact filename.
+	out, _, err := doRun(t, "undo", "--url", url, "--token", "tok", "--yes", "--state-dir", stateDir)
+	if err != nil {
+		t.Fatalf("undo error = %v\n%s", err, out)
+	}
+	if want := "https://supernuclear.substack.com/p/radish-is-sold?utm_source=email&post_id=1"; fake.urls["dirty"] != want {
+		t.Errorf("url after undo = %q, want %q", fake.urls["dirty"], want)
+	}
+	if _, err := journal.Load(path); err != nil {
+		t.Errorf("journal unreadable: %v", err)
+	}
+}
+
+func TestStateDirEnv(t *testing.T) {
+	_, url := startFake(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	envDir := t.TempDir()
+	t.Setenv("KARAKEEP_SCRUB_STATE", envDir)
+
+	if _, _, err := doRun(t, "clean", "--url", url, "--token", "tok", "--yes"); err != nil {
+		t.Fatalf("clean error = %v", err)
+	}
+	if _, err := journal.Latest(envDir); err != nil {
+		t.Fatalf("KARAKEEP_SCRUB_STATE ignored: %v", err)
+	}
+}
+
+func TestResolveStateDirPrecedence(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", "/xdg")
+	t.Setenv("KARAKEEP_SCRUB_STATE", "/env")
+
+	if got, _ := resolveStateDir("/explicit"); got != "/explicit" {
+		t.Errorf("flag did not win: %q", got)
+	}
+	if got, _ := resolveStateDir(""); got != "/env" {
+		t.Errorf("env did not beat the default: %q", got)
+	}
+
+	t.Setenv("KARAKEEP_SCRUB_STATE", "")
+	if got, _ := resolveStateDir(""); got != filepath.Join("/xdg", "karakeep-scrub") {
+		t.Errorf("default = %q", got)
+	}
+}

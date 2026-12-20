@@ -1,14 +1,30 @@
 # karakeep-scrub
 
 Strips tracking parameters (`utm_*`, `fbclid`, `mc_cid`, per-site cruft like
-Substack's `publication_id` and Medium's `source=`) from the bookmarks in your
+Substack's `publication_id`) from the bookmarks in your
 [Karakeep](https://karakeep.app) library.
 
-Karakeep stores whatever URL you hand it, so newsletter and share-button links
-arrive full of parameters that do nothing except identify you. This tool lists
-them, asks before changing anything, and can undo a run.
+This tool rewrites rows in your bookmark library, which is exactly the kind of
+thing you should be suspicious of. So before anything else, here is what it does
+and does not do.
 
-Upstream request: [karakeep-app/karakeep#633](https://github.com/karakeep-app/karakeep/issues/633).
+## Safety, up front
+
+- **Nothing changes until you say so.** `scan` is read-only. `clean` shows every
+  proposed rewrite and asks `y / n / a(ll) / q(uit)` per bookmark. Only
+  `clean --yes` runs unattended, and `clean --dry-run` is an alias for `scan`.
+- **Every change is journalled before you need it.** Runs write a JSON record to
+  `~/.local/state/karakeep-scrub/` (mode `600`), and `karakeep-scrub undo`
+  replays the most recent one. The journal path is printed at the end of every
+  run.
+- **Bookmarks that are already clean are never touched.** No blanket rewrites,
+  no "normalise everything" pass, and a second run is a no-op.
+- **Changes go through the Karakeep API**, not its database. Karakeep re-crawls
+  the new URL itself, so titles, descriptions and the search index stay
+  consistent. Editing the SQLite file by hand would not.
+- **Unparseable URLs are counted and skipped**, never dropped.
+- **Your token is only ever sent to the instance you configure.** No telemetry,
+  no phoning home, and the ClearURLS import reads one file or URL you name.
 
 ## Install
 
@@ -17,6 +33,8 @@ go install github.com/RayBB/karakeep-scrub@latest
 ```
 
 Or from a checkout: `go build -o karakeep-scrub .`
+
+Requires Go 1.24+. No dependencies beyond the standard library.
 
 ## Configure
 
@@ -38,24 +56,22 @@ Flags win over the environment, which wins over the config file.
 ## Use
 
 ```sh
-# read-only: what would change?
-karakeep-scrub scan
-
-# interactive: y / n / a(ll) / q(uit) per bookmark
-karakeep-scrub clean
-
-# hands-off, e.g. from cron
-karakeep-scrub clean --yes
-
-# undo the most recent run
-karakeep-scrub undo
+karakeep-scrub scan              # read-only: what would change, and why
+karakeep-scrub clean             # interactive: y / n / a(ll) / q(uit)
+karakeep-scrub clean --yes       # hands-off, e.g. from cron
+karakeep-scrub undo              # reverse the most recent run
 ```
 
-`scan --json` emits machine-readable output for scripting. `clean --dry-run` is
-an alias for `scan`.
+Useful flags:
 
-To audit without touching the network (or to diff two dumps), point scan at a
-saved API response:
+| flag | effect |
+|---|---|
+| `--json` | machine-readable output; also makes `clean` non-interactive |
+| `--dry-run` | show what would change, touch nothing (same as `scan`) |
+| `--rules PATH\|URL` | layer ClearURLS rules on the built-ins |
+| `--state-dir DIR` | where the journal lives, or `$KARAKEEP_SCRUB_STATE` |
+
+### Auditing without network access
 
 ```sh
 curl -s -H "Authorization: Bearer $KARAKEEP_TOKEN" \
@@ -63,24 +79,30 @@ curl -s -H "Authorization: Bearer $KARAKEEP_TOKEN" \
 karakeep-scrub scan --from-json dump.json
 ```
 
+### Running in a container
+
+`--state-dir` exists for containers. Without it the journal lands in the
+container's throwaway filesystem, so `undo` has nothing to replay after the
+container exits. Mount a volume and point the flag at it.
+
 ## What it removes
 
 The built-in ruleset is deliberately conservative, in two tiers:
 
 - **Global**: unambiguous tracking names — `utm_*` (by prefix), `fbclid`,
   `gclid`, `gbraid`, `wbraid`, `msclkid`, `mc_cid`, `mc_eid`, `_hsenc`,
-  `mkt_tok`, `igshid`, `si` on YouTube, `ref`, and friends.
-- **Host-scoped**: names that are only tracking on particular sites, so they
-  are never removed elsewhere. `publication_id`, `post_id`, `r`, `isFreemail`
-  and `triedRedirect` on `*.substack.com`; `source` on `*.medium.com`; `si` on
-  YouTube; `post_id` on Patreon.
+  `mkt_tok`, `igshid`, `ref`, and friends.
+- **Host-scoped**: names that are only tracking on particular sites, so they are
+  never removed elsewhere. `publication_id`, `post_id`, `r`, `isFreemail` and
+  `triedRedirect` on `*.substack.com`; `source` on `*.medium.com`; `si` and `pp`
+  on YouTube; `post_id` on Patreon.
 
 That scoping is the point: `?source=` on some random site may be load-bearing,
 so it stays unless the host says otherwise.
 
 ## ClearURLS rules
 
-You can layer the community [ClearURLs rules](https://github.com/ClearURLs/Rules)
+You can layer the community [ClearURLS rules](https://github.com/ClearURLs/Rules)
 on top, which covers far more sites than the built-ins:
 
 ```sh
@@ -95,35 +117,27 @@ purpose — silently rewriting a bookmark to a *different* URL is not a decision
 this tool should make for you. Providers that fail to compile are reported and
 skipped rather than disabling the whole file.
 
-One subtlety worth knowing: ClearURLS `rules` are regexes over parameter
-**names**, matched in full, so a rule of `kw` means the parameter named `kw`.
-Matching them unanchored against `name=value` pairs looks right and then eats
-YouTube's `v=` whenever a video id happens to contain `kw`. There is a
-regression test for exactly that.
+Two subtleties:
 
-## Safety
-
-- Every change goes through `PATCH /api/v1/bookmarks/{id}`, so Karakeep
-  re-crawls the new URL and its index stays consistent. Editing the SQLite file
-  by hand would not.
-- Runs are journalled to `~/.local/state/karakeep-scrub/*.json` (mode `600`),
-  and `undo` replays a journal in reverse.
-- Untouched bookmarks are never patched, and a second run is a no-op.
-- Bookmarks with unparseable URLs are counted and skipped, never dropped.
+- ClearURLS `rules` are regexes over parameter **names**, matched in full, so a
+  rule of `kw` means the parameter named `kw`. Matching them unanchored against
+  `name=value` pairs looks right and then eats YouTube's `v=` whenever a video
+  id happens to contain `kw`. There is a regression test for exactly that.
+- The upstream file is `data.min.json`, wrapped in `{"providers": {...}}`, and
+  entries may lack a `urlPattern`. An empty pattern would compile and match
+  every URL, so those are skipped with a warning.
 
 ## Limitations
 
 - Links only; text and asset bookmarks are ignored.
 - No per-user rules file yet — the built-ins plus ClearURLS is what you get.
-- Karakeep itself is the right place for this. When it grows save-time cleaning,
-  this tool becomes redundant.
+- Karakeep itself is the right place for this. When it grows save-time cleaning
+  ([#633](https://github.com/karakeep-app/karakeep/issues/633)), this tool
+  becomes redundant.
 
 ## Development
 
 ```sh
-go test ./...
+go test ./...     # hermetic: client, rules and CLI suites use httptest
 go vet ./...
 ```
-
-Tests are hermetic: the client and CLI suites run against `httptest` servers, so
-nothing touches a real instance.

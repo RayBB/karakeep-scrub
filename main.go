@@ -137,6 +137,19 @@ func (c connFlags) resolve() (settings, error) {
 	return s, nil
 }
 
+// resolveStateDir picks where journals go: explicit flag, then environment, then
+// the platform default. Docker users need the first two so the journal can live
+// on a mounted volume instead of the container's throwaway filesystem.
+func resolveStateDir(flagValue string) (string, error) {
+	if flagValue != "" {
+		return flagValue, nil
+	}
+	if env := os.Getenv("KARAKEEP_SCRUB_STATE"); env != "" {
+		return env, nil
+	}
+	return journal.Dir()
+}
+
 func defaultConfigPath() string {
 	dir, err := os.UserConfigDir()
 	if err != nil {
@@ -377,10 +390,12 @@ func runClean(args []string, out, errOut io.Writer) error {
 	var (
 		conn                 connFlags
 		rules                string
+		stateDir             string
 		dryRun, yes, jsonOut bool
 	)
 	addConnFlags(fs, &conn)
 	fs.StringVar(&rules, "rules", "", "ClearURLS rules file or URL")
+	fs.StringVar(&stateDir, "state-dir", "", "directory for the undo journal")
 	fs.BoolVar(&dryRun, "dry-run", false, "show what would change, touch nothing")
 	fs.BoolVar(&yes, "yes", false, "apply without prompting")
 	fs.BoolVar(&yes, "y", false, "shorthand for --yes")
@@ -470,7 +485,7 @@ apply:
 
 	fmt.Fprintf(out, "\ncleaned %d, failed %d, skipped %d\n", applied, failed, skipped)
 	if run.Len() > 0 {
-		dir, err := journal.Dir()
+		dir, err := resolveStateDir(stateDir)
 		if err == nil {
 			if path, err := run.Write(dir); err == nil {
 				fmt.Fprintf(out, "journal: %s\n", path)
@@ -490,10 +505,12 @@ func runUndo(args []string, out, errOut io.Writer) error {
 	var (
 		conn                 connFlags
 		journalPath          string
+		stateDir             string
 		dryRun, yes, jsonOut bool
 	)
 	addConnFlags(fs, &conn)
 	fs.StringVar(&journalPath, "journal", "", "journal file (default: the most recent run)")
+	fs.StringVar(&stateDir, "state-dir", "", "directory holding the undo journal")
 	fs.BoolVar(&dryRun, "dry-run", false, "show what would be reverted")
 	fs.BoolVar(&yes, "yes", false, "revert without prompting")
 	fs.BoolVar(&yes, "y", false, "shorthand for --yes")
@@ -503,7 +520,7 @@ func runUndo(args []string, out, errOut io.Writer) error {
 	}
 
 	if journalPath == "" {
-		dir, err := journal.Dir()
+		dir, err := resolveStateDir(stateDir)
 		if err != nil {
 			return err
 		}
